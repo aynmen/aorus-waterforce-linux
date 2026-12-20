@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=waterforce monitor
+Name[ar]=مراقب المبرّد waterforce
+Name[tr]=waterforce soğutucu izleyici
+Name[ru]=Монитор кулера waterforce
+Name[de]=waterforce Kühlerüberwachung
+Name[es]=Monitor de refrigeración waterforce
+Name[fr]=Surveillance du refroidisseur waterforce
+Name[pt_BR]=Monitor do water cooler waterforce
+Name[zh_CN]=waterforce 水冷监视器
+Name[ja]=waterforce クーラーモニター
+Name[hi]=waterforce कूलर मॉनिटर
+Name[fa]=پایشگر خنک‌کننده waterforce
+Comment=Tray monitor for the waterforce cooler service (read-only, never talks to the cooler)
+Comment[ar]=أيقونة شريط لمراقبة خدمة المبرّد (قراءة فقط، لا تتصل بالمبرّد)
+Comment[tr]=Soğutucu hizmeti için sistem tepsisi izleyicisi (yalnızca okur, soğutucuyla konuşmaz)
+Exec=/usr/bin/python3 /usr/local/share/waterforce/gui/waterforce_gui.py
+Icon=temperature-normal
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

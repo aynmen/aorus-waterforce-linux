@@ -1,0 +1,3 @@
+# AORUS WATERFORCE X (1044:7a4d), for the USER service only (no "waterforce" group needed):
+# the user logged in at the local seat gets access. Access ends when the session ends.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1044", ATTRS{idProduct}=="7a4d", MODE="0660", TAG+="uaccess"

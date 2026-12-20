@@ -1,0 +1,38 @@
+# Proprietary vendor material and private captures: never publish
+reference/
+
+# Local / personal working files
+CLAUDE.md
+.claude/
+watch_*
+docs/.run*.txt
+*.good
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Editors, caches, OS files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+.cache/
+
+# Fake status files from tools/fake_status.py examples
+wf-status.json
+*.tmp

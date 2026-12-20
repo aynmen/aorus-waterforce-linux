@@ -1,0 +1,4 @@
+# AORUS WATERFORCE X (1044:7a4d)
+# GROUP: the system service (user/group "waterforce") can open the cooler at any time.
+# uaccess: the user logged in at the local seat can also use the command-line tool.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1044", ATTRS{idProduct}=="7a4d", GROUP="waterforce", MODE="0660", TAG+="uaccess"
