@@ -1,0 +1,70 @@
+# systemd SYSTEM service for AORUS WATERFORCE X (1044:7a4d) - the recommended way.
+# Starts at boot (before login) and sends the CPU temperature to the cooler every 2 s.
+# The cooler keeps the LAST temperature it received, so this service must always run.
+# On every stop (stop/restart, crash, SIGKILL, watchdog) the cooler is left at 90 C (fans
+# fast). One narrow exception: a clean stop while the system itself shuts down or reboots
+# (`systemctl is-system-running` = stopping) leaves real CPU temperature + 5 C instead, so
+# the fans are not at full speed through the next boot. Unknown state -> 90 C.
+#
+# Needs: /usr/local/bin/waterforce.py, the "waterforce" user (sysusers/waterforce.conf)
+# and the udev rule (udev/70-waterforce.rules). See README.md for the install commands.
+# To never change fan/pump modes, add --no-set-modes to ExecStart.
+
+[Unit]
+Description=AORUS WATERFORCE X: feed CPU temperature to the AIO cooler
+# keep restarting forever, the cooler must never be left without a fresh temperature
+StartLimitIntervalSec=0
+# Stopped BEFORE D-Bus at shutdown, so the stop-time check `systemctl is-system-running`
+# (shutdown exception, see below) still gets an answer in the daemon and in ExecStopPost.
+After=dbus.service
+
+[Service]
+Type=notify
+User=waterforce
+Group=waterforce
+ExecStart=/usr/bin/python3 /usr/local/bin/waterforce.py daemon --apply
+# runs after every stop: clean stop, crash, SIGKILL, watchdog kill. It is the LAST write, so
+# it makes the same decision as the daemon (SERVICE_RESULT=success + system stopping).
+ExecStopPost=/usr/bin/python3 /usr/local/bin/waterforce.py safe-temp --apply
+Restart=always
+RestartSec=1
+# the daemon sends WATCHDOG=1 every 0.5 s; if it hangs for 10 s systemd kills and restarts it
+WatchdogSec=10
+TimeoutStopSec=10
+Environment=PYTHONUNBUFFERED=1
+# /run/waterforce/status.json: the daemon's state for the GUI, rewritten every second
+# (atomic rename, mode 0644). The directory is readable by everyone, writable only by the
+# service user. The GUI only reads this file; it never opens the cooler.
+RuntimeDirectory=waterforce
+RuntimeDirectoryMode=0755
+UMask=0027
+
+# Sandboxing: the daemon only reads /sys (CPU sensor) and opens the cooler's hidraw node.
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

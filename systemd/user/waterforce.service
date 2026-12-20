@@ -1,0 +1,37 @@
+# ALTERNATIVE (not recommended): systemd USER service for AORUS WATERFORCE X (1044:7a4d).
+# Sends the CPU temperature to the cooler every 2 s. The cooler keeps the LAST temperature
+# it received, so without this service its fan/pump curves do not react to CPU load.
+# Recommended instead: the system service in systemd/waterforce.service (starts at boot,
+# before login, and does not lose access to the device when the session ends).
+#
+# Install (as your user, no sudo):
+#   install -Dm755 waterforce.py ~/.local/bin/waterforce.py
+#   install -Dm644 systemd/user/waterforce.service ~/.config/systemd/user/waterforce.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now waterforce.service
+# Needs the udev rule (udev/70-waterforce.rules) so your user can open the hidraw node.
+# To never change the fan/pump modes, add --no-set-modes to ExecStart.
+
+[Unit]
+Description=AORUS WATERFORCE X: feed CPU temperature to the AIO cooler
+# keep restarting forever, the cooler must never be left without a fresh temperature
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 %h/.local/bin/waterforce.py daemon --apply
+# runs after every stop: clean stop, crash, SIGKILL, watchdog kill. Leaves the cooler a
+# safe high temperature (90 C) so fans/pump run fast while the daemon is not running.
+ExecStopPost=/usr/bin/python3 %h/.local/bin/waterforce.py safe-temp --apply
+# $XDG_RUNTIME_DIR/waterforce/status.json: state for the GUI (read-only for it)
+RuntimeDirectory=waterforce
+RuntimeDirectoryMode=0755
+Restart=always
+RestartSec=1
+# the daemon sends WATCHDOG=1 every 2 s; if it hangs for 10 s systemd kills and restarts it
+WatchdogSec=10
+TimeoutStopSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
