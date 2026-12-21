@@ -278,6 +278,9 @@ every tab: the state of the service. Below it, two tabs:
 - **Lighting:** a drawing of the cooler (pump head, tubes, radiator, three fans) whose rings show
   the lighting the service is running. Effects are animated in the drawing with GCC's timings.
   The drawing is made by the GUI itself, sends nothing, and only approximates the real LEDs.
+  The lit ring drawn around the pump head is only an illustration: on the cooler the round
+  screen on the pump head is an LCD, which the lighting commands do not control. Only the fan
+  rings are confirmed.
   Next to it: effect buttons (static, pulse, flash, double flash, colour cycle, rainbow wave,
   off), 8 preset colours plus *Custom…*, brightness (disabled for pulse and rainbow wave, with
   the reason shown) and *Turn off*.
