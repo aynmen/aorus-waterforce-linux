@@ -22,6 +22,10 @@ In the files that need review, every string carries the translator comment
 `NEEDS NATIVE SPEAKER REVIEW` (kept by `lupdate`, shown by Qt Linguist). Remove it from a
 string once a native speaker has checked it.
 
+The Lighting strings (36 strings: "Lighting", "Fans & Pump", the effect and colour names, the
+brightness/colour controls, the preview note and the messages) carry the same comment **in
+every language, Arabic and Turkish included**: no native speaker has checked them yet.
+
 The most important strings are the ones a user sees when the service is not running:
 "Service stopped", "The cooler keeps the last value it received, so cooling may not be safe
 under load.", "Start the service:" and "See why it stopped:". The commands next to them
