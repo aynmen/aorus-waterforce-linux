@@ -4,7 +4,7 @@
 <context>
     <name>Tx</name>
     <message numerus="yes">
-        <location filename="../waterforce_gui.py" line="142" />
+        <location filename="../waterforce_gui.py" line="142"/>
         <source>No update from the service for %Ln second(s).</source>
         <translation>
             <numerusform>No update from the service for %Ln second.</numerusform>
@@ -12,7 +12,7 @@
         </translation>
     </message>
     <message numerus="yes">
-        <location filename="../waterforce_gui.py" line="211" />
+        <location filename="../waterforce_gui.py" line="211"/>
         <source>Service running · version %1 · updated %Ln second(s) ago</source>
         <translation>
             <numerusform>Service running · version %1 · updated %Ln second ago</numerusform>
