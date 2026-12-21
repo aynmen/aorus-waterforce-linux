@@ -35,6 +35,7 @@ def fake(state, t=None, phase=0.0):
         "limits": {"liquid_alarm_c": wf.LIQUID_ALARM_C, "liquid_clear_c": wf.LIQUID_CLEAR_C,
                    "fallback_temp_c": wf.FALLBACK_TEMP_C},
         "warnings": [],
+        "lighting": {"effect": "static", "color": "FF5A00", "brightness": 80, "error": None},
     }
     w = lambda ago, level, msg: {"time": round(t - ago, 1), "level": level, "message": msg}  # noqa: E731
     if state == "liquid":
