@@ -26,6 +26,8 @@ ExecStopPost=/usr/bin/python3 %h/.local/bin/waterforce.py safe-temp --apply
 # $XDG_RUNTIME_DIR/waterforce/status.json: state for the GUI (read-only for it)
 RuntimeDirectory=waterforce
 RuntimeDirectoryMode=0755
+# lighting: control.sock next to status.json; the setting is kept in ~/.local/state/waterforce
+StateDirectory=waterforce
 Restart=always
 RestartSec=1
 # the daemon sends WATCHDOG=1 every 2 s; if it hangs for 10 s systemd kills and restarts it

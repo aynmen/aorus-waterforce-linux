@@ -30,6 +30,10 @@ USAGE
   waterforce.py set-mode fan 6 --apply --save
   waterforce.py host-temp                 # dry run: shows the CPU temp and the packet
   waterforce.py host-temp --apply         # send the CPU temp to the cooler every 2 s
+  waterforce.py rgb color FF0000          # dry run: prints the RGB frames only
+  waterforce.py rgb color FF0000 --apply  # through the running service (group "waterforce")
+  waterforce.py rgb effect pulse --color 00FF00 --apply
+  waterforce.py --fake-device rgb effect cycle --direct --apply   # no hardware: frames printed
 
 HOST TEMPERATURE
   The cooler's fan and pump curves follow a temperature that the host must send
@@ -38,13 +42,16 @@ HOST TEMPERATURE
 """
 import argparse
 import collections
+import contextlib
 import json
 import glob
 import math
 import os
+import re
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -64,6 +71,8 @@ CMD_CURVE = 0xD9
 CMD_SET_MODE = 0xE5
 CMD_SAVE = 0xB6
 CMD_HOST_DATA = 0xE0
+CMD_RGB_COLOR = 0xCD    # 99 cd RR GG BB: ring colour, already scaled by brightness (docs/rgb/RGB_PROTOCOL.md)
+CMD_RGB_MODE = 0xC9     # 99 c9 MM ...: firmware lighting mode (only the two frames below are sent)
 
 TYPE_FAN, TYPE_PUMP = 1, 2   # observed: e5 01 xx -> fan, e5 02 xx -> pump
 
@@ -74,7 +83,7 @@ TYPE_FAN, TYPE_PUMP = 1, 2   # observed: e5 01 xx -> fan, e5 02 xx -> pump
 HOST_DATA_SUB = 0x01
 HOST_DATA_TAIL = (0x1C, 0x02, 0x03, 0x14, 0x1D, 0x00, 0x02, 0x08)
 HOST_INTERVAL_S = 2.0
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 STATUS_FILE = "/run/waterforce/status.json"   # daemon: state for the GUI (read-only for others)
 STATUS_WRITE_S = 1.0     # daemon: rewrite the status file this often
 STATUS_WARNINGS = 5      # daemon: last warnings/critical messages kept in the status file
@@ -254,6 +263,64 @@ def timed_io(fn, timeout=IO_TIMEOUT_S, what="hidraw I/O"):
     return box.get("v")
 
 
+RGB_LOCK_WAIT_S = 0.05   # lighting thread: longest wait for the I/O lock, then the frame is skipped
+RGB_IO_TIMEOUT_S = 0.3   # lighting thread: longest wait for one hidraw write
+
+
+class IOLock:
+    """The one lock for all cooler I/O of this process: fan/pump/temperature writes, status
+    polls (held from the write until the reply arrives, so nothing lands in between) and
+    RGB frames.
+
+    Two kinds of users: main() is the daemon loop and the command line; it waits for the lock
+    (bounded) and has priority. low() is the lighting thread: it never queues behind main().
+    If main() is waiting, or the lock cannot be had within the timeout, low() gives up and
+    the caller skips its frame. So fan/pump safety never waits on lighting, except for at
+    most one RGB write already in progress (RGB_IO_TIMEOUT_S at worst)."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._count = threading.Lock()
+        self._main_waiting = 0
+
+    @contextlib.contextmanager
+    def main(self, timeout, what="cooler I/O"):
+        with self._count:
+            self._main_waiting += 1
+        try:
+            got = self._lock.acquire(timeout=max(0.0, timeout))
+        finally:
+            with self._count:
+                self._main_waiting -= 1
+        if not got:
+            raise IOTimeout(f"{what}: I/O lock still busy after {timeout:g} s")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def main_waiting(self):
+        return self._main_waiting > 0
+
+    @contextlib.contextmanager
+    def low(self, timeout=RGB_LOCK_WAIT_S):
+        """Yields True with the lock held, or False (lock busy / main waiting): skip the frame."""
+        got = False
+        if not self.main_waiting():
+            got = self._lock.acquire(timeout=timeout)
+            if got and self.main_waiting():     # main started waiting meanwhile: it goes first
+                self._lock.release()
+                got = False
+        try:
+            yield got
+        finally:
+            if got:
+                self._lock.release()
+
+
+IO_LOCK = IOLock()
+
+
 class Cooler:
     def __init__(self, path, deadline=None):
         self.path = path
@@ -271,10 +338,21 @@ class Cooler:
         return min(want, left)
 
     def close(self):
+        """Close under the I/O lock, so the lighting thread never writes to a closed (and
+        perhaps reused) file descriptor. If the lock cannot be had in time, close anyway."""
         try:
-            os.close(self.fd)
-        except OSError:
-            pass
+            with IO_LOCK.main(IO_TIMEOUT_S, f"close {self.path}"):
+                self._close_fd()
+        except IOTimeout:
+            self._close_fd()
+
+    def _close_fd(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _drain(self):
         while select.select([self.fd], [], [], 0)[0]:
@@ -283,19 +361,17 @@ class Cooler:
             except BlockingIOError:
                 break
 
-    def send(self, *cmd_bytes):
-        report = build_report(*cmd_bytes)
-        n = timed_io(lambda: os.write(self.fd, report), timeout=self._left(IO_TIMEOUT_S),
-                     what=f"write {self.path}")
+    def _write(self, report, timeout):
+        """One complete output report. Called with IO_LOCK held."""
+        fd = self.fd
+        if fd is None:
+            raise OSError(f"{self.path}: closed")
+        n = timed_io(lambda: os.write(fd, report), timeout=timeout, what=f"write {self.path}")
         if n != len(report):
             raise OSError(f"short write on {self.path}: {n} of {len(report)} bytes")
 
-    def query(self, cmd, *args, timeout=1.5):
-        """Send a command and wait for the reply that echoes the same command byte.
-        Reads never block (select + O_NONBLOCK); the write is timed (timed_io)."""
-        self._drain()
-        self.send(cmd, *args)
-        end = time.time() + self._left(timeout)
+    def _read_reply(self, cmd, timeout):
+        end = time.time() + timeout
         while time.time() < end:
             if select.select([self.fd], [], [], 0.1)[0]:
                 try:
@@ -308,8 +384,99 @@ class Cooler:
                     return bytes(data)
         raise TimeoutError(f"no reply to command 0x{cmd:02X} from {self.path}")
 
+    def send(self, *cmd_bytes):
+        report = build_report(*cmd_bytes)
+        with IO_LOCK.main(self._left(IO_TIMEOUT_S), f"write {self.path}"):
+            self._write(report, self._left(IO_TIMEOUT_S))
+
+    def query(self, cmd, *args, timeout=1.5):
+        """Send a command and wait for the reply that echoes the same command byte.
+        Reads never block (select + O_NONBLOCK); the write is timed (timed_io). The I/O lock
+        is held from the write to the reply, so no other frame can come in between."""
+        with IO_LOCK.main(self._left(IO_TIMEOUT_S), f"query {self.path}"):
+            if self.fd is None:
+                raise OSError(f"{self.path}: closed")
+            self._drain()
+            self._write(build_report(cmd, *args), self._left(IO_TIMEOUT_S))
+            return self._read_reply(cmd, self._left(timeout))
+
+    def send_rgb(self, cmd_bytes):
+        """Lighting thread only: one RGB frame (99 cd / 99 c9), low priority. Returns False
+        without writing when the I/O lock is busy (the frame is skipped). Raises OSError
+        on a write error. Refuses any other command byte."""
+        check_rgb_bytes(cmd_bytes)
+        with IO_LOCK.low() as got:
+            if not got:
+                return False
+            self._write(build_report(*cmd_bytes), RGB_IO_TIMEOUT_S)
+            return True
+
+
+class FakeDevice(Cooler):
+    """--fake-device: a cooler that only exists in memory, for dry runs and tests. Nothing
+    is sent anywhere: every output report is logged (hex, trailing zero padding left out)
+    and kept in self.frames. Status/mode replies are made up. It goes through the same
+    IO_LOCK as the real device, so the locking is exercised too."""
+
+    def __init__(self, path="fake", deadline=None, log=None, write_delay=0.0):
+        self.path, self.deadline, self.fd = path, deadline, -1
+        self.frames = []            # (time.monotonic(), "tx"|"rx", bytes trimmed)
+        self.log = log if log is not None else (lambda line: print(line, file=sys.stderr, flush=True))
+        self.write_delay = write_delay   # seconds per write (tests: a slow device)
+        self.fan_mode, self.pump_mode = SERVICE_FAN_MODE, SERVICE_PUMP_MODE
+
+    @staticmethod
+    def trim(report):
+        n = len(report.rstrip(b"\0"))
+        if len(report) > 1 and report[1] == CMD_RGB_COLOR:
+            n = max(n, 5)           # 99 cd 00 00 00 (off) keeps its three colour bytes
+        return bytes(report[:max(n, 2)])
+
+    def _close_fd(self):
+        self.fd = None
+
+    def _drain(self):
+        pass
+
+    def _write(self, report, timeout):
+        if self.fd is None:
+            raise OSError(f"{self.path}: closed")
+        if len(report) != OUT_LEN or report[0] != REPORT_ID:
+            raise OSError(f"{self.path}: malformed report")
+        if self.write_delay:
+            time.sleep(self.write_delay)
+        t = self.trim(report)
+        self.frames.append((time.monotonic(), "tx", t))
+        if report[1] == CMD_SET_MODE:
+            if report[2] == TYPE_FAN:
+                self.fan_mode = report[3]
+            elif report[2] == TYPE_PUMP:
+                self.pump_mode = report[3]
+        self.log(f"FAKE TX {t.hex(' ')}")
+
+    def _read_reply(self, cmd, timeout):
+        r = bytearray(IN_LEN)
+        r[0], r[1] = REPORT_ID, cmd
+        if cmd == CMD_STATUS:
+            r[2:5] = (1100).to_bytes(3, "little")
+            r[5:8] = (2100).to_bytes(3, "little")
+            r[8], r[9], r[13] = 42, 65, 25
+        elif cmd == CMD_MODES:
+            r[2], r[3] = self.fan_mode, self.pump_mode
+        elif cmd == CMD_MODEL:
+            r[2] = 2
+        elif cmd == CMD_FANQTY:
+            r[2] = 3
+        self.frames.append((time.monotonic(), "rx", bytes(r[:2])))
+        return bytes(r)
+
+
+FAKE_DEVICE = None      # set by --fake-device: every open returns this instead of a hidraw node
+
 
 def open_cooler(explicit=None):
+    if FAKE_DEVICE is not None:
+        return FAKE_DEVICE
     candidates = [explicit] if explicit else find_nodes()
     if not candidates:
         sys.exit("no hidraw node for 1044:7a4d found. Is the cooler's USB cable connected?")
@@ -412,6 +579,11 @@ def try_open(explicit=None, deadline=None, errors=None):
     """Like open_cooler, but returns None instead of exiting (for long-running loops).
     `deadline` (time.monotonic()) limits all of its I/O. If `errors` is a list, the reason
     for every failure is appended to it as text."""
+    if FAKE_DEVICE is not None:
+        FAKE_DEVICE.deadline = deadline
+        if FAKE_DEVICE.fd is None:
+            FAKE_DEVICE.fd = -1         # "re-opened" after a close
+        return FAKE_DEVICE
     nodes = [explicit] if explicit else find_nodes()
     if not nodes and errors is not None:
         errors.append(f"no hidraw node for {VID:04x}:{PID:04x} (cooler unplugged or not re-detected yet)")
@@ -558,6 +730,486 @@ def send_safe_temp(c, device=None, temp=FALLBACK_TEMP_C, why=None):
     return False
 
 
+# ----------------------------------------------------------------- RGB lighting
+# Decoded from GCC USB captures (docs/rgb/RGB_PROTOCOL.md). Only two commands are ever sent
+# for lighting: 99 cd (colour now) and 99 c9 with exactly the two frames GCC was seen sending.
+# Everything that runs an effect (flash, pulse, ...) streams 99 cd frames from the host, like
+# GCC does. Firmware brightness/speed and the other c9 mode IDs are unknown: not offered.
+RGB_MODE_FRAMES = {
+    "direct": (CMD_RGB_MODE, 0x01, 0x64, 0x0A, 0xCC),         # seen when GCC left Rainbow Wave
+    "rainbow": (CMD_RGB_MODE, 0x08, 0x64, 0x09, 0xCC, 0xCC),  # GCC "Rainbow Wave" (runs in the cooler)
+}
+RGB_EFFECTS = ("static", "flash", "dflash", "pulse", "cycle", "rainbow", "off")
+RGB_DEFAULT = {"effect": "static", "color": "FFFFFF", "brightness": 80}   # 80 % = GCC's default
+RGB_RETRY_S = 0.1        # a one-time frame (static colour, off, mode) that was skipped: retry after this
+RGB_ERROR_BACKOFF_S = 1.0
+RGB_MIN_GAP_S = 0.05     # at least this between two RGB frames: the cooling loop always finds the device
+                         # free between them (GCC's fastest step is 0.2415 s, so no effect is changed)
+LIGHTING_SOCKET = "control.sock"     # in the runtime directory, next to status.json
+LIGHTING_REQ_MAX = 1024              # bytes per request line (more: rejected)
+LIGHTING_READ_TIMEOUT_S = 1.0        # per connection: the whole request must arrive within this
+_HEX6 = re.compile(r"[0-9A-Fa-f]{6}")
+
+
+def check_rgb_bytes(cmd_bytes):
+    """Only the lighting frames this module builds may go out on the lighting path."""
+    cmd_bytes = tuple(cmd_bytes)
+    if cmd_bytes in RGB_MODE_FRAMES.values():
+        return
+    if len(cmd_bytes) == 4 and cmd_bytes[0] == CMD_RGB_COLOR and all(
+            isinstance(v, int) and 0 <= v <= 255 for v in cmd_bytes[1:]):
+        return
+    raise ValueError(f"not an allowed lighting frame: {cmd_bytes!r}")
+
+
+def rgb_scale(rgb, brightness):
+    """GCC scales on the host: floor(channel * brightness / 100). 80 %: FF -> CC."""
+    return tuple(int(c) * int(brightness) // 100 for c in rgb)
+
+
+def rgb_color_bytes(rgb):
+    r, g, b = (int(v) for v in rgb)
+    cmd = (CMD_RGB_COLOR, r, g, b)
+    check_rgb_bytes(cmd)
+    return cmd
+
+
+def parse_color(s):
+    """'FF0000' / '#ff0000' -> (255, 0, 0); ValueError otherwise."""
+    if not isinstance(s, str):
+        raise ValueError("color must be a string RRGGBB")
+    s = s.strip().lstrip("#")
+    if not _HEX6.fullmatch(s):
+        raise ValueError("color must be RRGGBB (6 hex digits)")
+    return tuple(bytes.fromhex(s))
+
+
+def effect_steps(effect, rgb, brightness):
+    """The host-streamed effects as a list of ((r, g, b), hold seconds), looped forever.
+    Timings are GCC's at its default speed (RGB_PROTOCOL.md section 3)."""
+    black = (0, 0, 0)
+    if effect == "flash":       # colour 0.315 s, black to the end of a ~1.345 s period
+        on = rgb_scale(rgb, brightness)
+        return [(on, 0.315), (black, 1.03)]
+    if effect == "dflash":      # colour .33, black .31, colour .31, black 1.23 (period ~2.18 s)
+        on = rgb_scale(rgb, brightness)
+        return [(on, 0.33), (black, 0.31), (on, 0.31), (black, 1.23)]
+    if effect == "pulse":       # 24 frames of 0.2415 s, levels k/10, peak 100 % (brightness ignored)
+        levels = list(range(1, 10)) + [10, 10, 10] + list(range(9, 0, -1)) + [0, 0, 0]
+        return [(rgb_scale(rgb, 10 * k), 0.2415) for k in levels]
+    if effect == "cycle":       # hue wheel R-Y-G-C-B-M-R, 10 steps per segment, 0.297 s per step
+        peak = 255 * int(brightness) // 100
+        wheel = [(1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 1, 1), (0, 0, 1), (1, 0, 1), (1, 0, 0)]
+        out = []
+        for a, b in zip(wheel, wheel[1:]):
+            for k in range(10):
+                out.append((tuple(peak * (10 * x + (y - x) * k) // 10 for x, y in zip(a, b)), 0.297))
+        return out
+    raise ValueError(f"not a streamed effect: {effect}")
+
+
+def validate_lighting(obj, base=None):
+    """Strict check of a lighting setting (from the socket or the state file). `obj` may set
+    any of effect/color/brightness; the rest comes from `base` (or RGB_DEFAULT). Returns the
+    full, normalised setting; raises ValueError for anything else."""
+    if not isinstance(obj, dict):
+        raise ValueError("lighting must be an object")
+    extra = set(obj) - {"effect", "color", "brightness"}
+    if extra:
+        raise ValueError(f"unknown lighting field(s): {', '.join(sorted(map(str, extra)))}")
+    out = dict(base or RGB_DEFAULT)
+    if "effect" in obj:
+        if obj["effect"] not in RGB_EFFECTS:
+            raise ValueError(f"effect must be one of {', '.join(RGB_EFFECTS)}")
+        out["effect"] = obj["effect"]
+    if "color" in obj:
+        out["color"] = bytes(parse_color(obj["color"])).hex().upper()
+    if "brightness" in obj:
+        b = obj["brightness"]
+        if isinstance(b, bool) or not isinstance(b, int) or not 0 <= b <= 100:
+            raise ValueError("brightness must be an integer 0..100")
+        out["brightness"] = b
+    return out
+
+
+def lighting_plan(state, firmware):
+    """What to send for a setting: (one-time frames, looped steps or None, firmware mode
+    after the one-time frames). `firmware` is the c9 mode last sent ("direct", "rainbow")
+    or None if unknown (start, reconnect): then 99 c9 01 goes first, as GCC does when it
+    leaves the firmware effect."""
+    eff = state["effect"]
+    if eff == "rainbow":
+        return [RGB_MODE_FRAMES["rainbow"]], None, "rainbow"
+    once = [] if firmware == "direct" else [RGB_MODE_FRAMES["direct"]]
+    rgb, b = parse_color(state["color"]), state["brightness"]
+    if eff == "off":
+        once.append(rgb_color_bytes((0, 0, 0)))
+        return once, None, "direct"
+    if eff == "static":
+        once.append(rgb_color_bytes(rgb_scale(rgb, b)))
+        return once, None, "direct"
+    return once, [(rgb_color_bytes(c), hold) for c, hold in effect_steps(eff, rgb, b)], "direct"
+
+
+class LightingEngine:
+    """Runs the ring lighting in one background thread, so effects keep going whatever
+    the caller does (the daemon loop, the GUI closing).
+
+    Every frame goes through Cooler.send_rgb(), i.e. the low-priority side of IO_LOCK: a
+    frame that cannot get the lock at once is skipped (looped effects simply go on with
+    the next step; one-time frames are retried after RGB_RETRY_S). The engine never opens,
+    closes or re-discovers the cooler: the owner hands it the current one with
+    set_cooler() (None while it is missing). Until set_state() is called it sends nothing,
+    so a cooler whose lighting was never configured here is left alone."""
+
+    def __init__(self, logger=None):
+        self._cv = threading.Condition()
+        self._state = None
+        self._cooler = None
+        self._gen = 0
+        self._quit = False
+        self._thread = None
+        self._firmware = None
+        self._log = logger or (lambda level, msg: None)
+        self.idle = threading.Event()    # set when all one-time frames of the setting are out
+        self.idle.set()
+        self.sent = self.skipped = self.errors = 0
+        self.last_error = None
+
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="lighting", daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self, timeout=1.0):
+        with self._cv:
+            self._quit = True
+            self._cv.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def set_state(self, state):
+        with self._cv:
+            self._state = dict(state)
+            self._gen += 1
+            self.idle.clear()
+            self._cv.notify_all()
+
+    def set_cooler(self, cooler):
+        with self._cv:
+            if cooler is self._cooler:
+                return
+            self._cooler = cooler
+            self._firmware = None        # unknown after a (re)connect
+            self._gen += 1
+            if self._state is not None:
+                self.idle.clear()
+            self._cv.notify_all()
+
+    def state(self):
+        with self._cv:
+            return None if self._state is None else dict(self._state)
+
+    def status(self):
+        """For the status file: the current setting (None: never set) and the last error."""
+        with self._cv:
+            if self._state is None:
+                return None
+            return dict(self._state, error=self.last_error)
+
+    def _wait(self, gen, timeout):
+        """Sleep up to `timeout`; True if the setting or cooler changed (or quit) meanwhile."""
+        with self._cv:
+            if self._quit or self._gen != gen:
+                return True
+            self._cv.wait(timeout)
+            return self._quit or self._gen != gen
+
+    def _send(self, cooler, cmd, gen):
+        try:
+            ok = cooler.send_rgb(cmd)
+        except (OSError, TimeoutError) as e:
+            self.errors += 1
+            msg = f"{type(e).__name__}: {e}"
+            if msg != self.last_error:
+                self._log("warn", f"lighting frame not sent: {msg}")
+            self.last_error = msg
+            return "error"
+        if not ok:
+            self.skipped += 1
+            return "busy"
+        self.sent += 1
+        if cmd in RGB_MODE_FRAMES.values():
+            with self._cv:
+                if self._gen == gen:     # not if the cooler was replaced meanwhile (mode unknown there)
+                    self._firmware = "rainbow" if cmd == RGB_MODE_FRAMES["rainbow"] else "direct"
+        self.last_error = None
+        return "sent"
+
+    def _run(self):
+        while True:
+            with self._cv:
+                while not self._quit and (self._state is None or self._cooler is None):
+                    self._cv.wait()
+                if self._quit:
+                    return
+                gen, cooler, state, fw = self._gen, self._cooler, dict(self._state), self._firmware
+            once, steps, _ = lighting_plan(state, fw)
+            # one-time frames, in order, each retried until it is out (or the setting changes)
+            changed = False
+            while once and not changed:
+                r = self._send(cooler, once[0], gen)
+                if r == "sent":
+                    once.pop(0)
+                    if once:
+                        changed = self._wait(gen, RGB_MIN_GAP_S)
+                else:
+                    changed = self._wait(gen, RGB_RETRY_S if r == "busy" else RGB_ERROR_BACKOFF_S)
+            if changed:
+                continue
+            with self._cv:
+                if self._gen == gen:
+                    self.idle.set()
+            if not steps:
+                with self._cv:
+                    while not self._quit and self._gen == gen:
+                        self._cv.wait()
+                continue
+            i, nxt = 0, time.monotonic()
+            while True:
+                cmd, hold = steps[i]
+                self._send(cooler, cmd, gen)     # busy or error: skip this step, keep the rhythm
+                i = (i + 1) % len(steps)
+                nxt += hold
+                now = time.monotonic()
+                if nxt < now - 1.0:              # fell far behind (stall): restart the timing
+                    nxt = now
+                if self._wait(gen, max(RGB_MIN_GAP_S, nxt - now)):
+                    break
+
+
+def lighting_file_path(arg):
+    """--lighting-file, else $STATE_DIRECTORY/lighting.json (systemd StateDirectory=), else none."""
+    if arg is not None:
+        return arg or None
+    sd = os.environ.get("STATE_DIRECTORY", "").split(":")[0]
+    return os.path.join(sd, "lighting.json") if sd else None
+
+
+def load_lighting(path):
+    """The saved setting, or None (no file, or invalid: a warning is logged)."""
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read(LIGHTING_REQ_MAX + 1)
+        if len(raw) > LIGHTING_REQ_MAX:
+            raise ValueError("file too large")
+        return validate_lighting(json.loads(raw), RGB_DEFAULT)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log("warn", f"ignoring saved lighting {path}: {type(e).__name__}: {e}")
+        return None
+
+
+def save_lighting(path, state):
+    """Atomic write (temp file + rename). Errors are logged, never raised."""
+    if not path:
+        return
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (json.dumps(state, sort_keys=True) + "\n").encode())
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError as e:
+        log("warn", f"could not save lighting to {path}: {e}")
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def control_socket_path(arg, status_path):
+    """--control-socket, else control.sock next to the status file; '' = off."""
+    if arg is not None:
+        return arg or None
+    return os.path.join(os.path.dirname(status_path), LIGHTING_SOCKET) if status_path else None
+
+
+def handle_lighting_request(line, engine):
+    """One request line (bytes) -> reply dict. Protocol, one JSON object per line:
+         {"v": 1, "op": "get"}
+         {"v": 1, "op": "set", "lighting": {"effect": ..., "color": "RRGGBB", "brightness": 0..100}}
+    Lighting only: there is no request that reaches the fans, the pump or the temperature."""
+    try:
+        req = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {"ok": False, "error": "request is not valid JSON"}, None
+    if not isinstance(req, dict) or req.get("v") != 1 or req.get("op") not in ("get", "set"):
+        return {"ok": False, "error": "unsupported request (lighting only: op get|set, v 1)"}, None
+    allowed = {"v", "op"} | ({"lighting"} if req["op"] == "set" else set())
+    if set(req) - allowed:
+        return {"ok": False, "error": f"unknown field(s): {', '.join(sorted(map(str, set(req) - allowed)))}"}, None
+    if req["op"] == "get":
+        return {"ok": True, "lighting": engine.state()}, None
+    if "lighting" not in req:
+        return {"ok": False, "error": "missing 'lighting'"}, None
+    try:
+        new = validate_lighting(req["lighting"], engine.state() or RGB_DEFAULT)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}, None
+    engine.set_state(new)
+    return {"ok": True, "lighting": new}, new
+
+
+class ControlServer:
+    """The daemon's lighting socket (AF_UNIX stream, mode 0660: the service user and the
+    members of its group). One request per connection, at most LIGHTING_REQ_MAX bytes, read
+    within LIGHTING_READ_TIMEOUT_S. Runs in its own thread; any error here is logged and
+    never reaches the cooling loop."""
+
+    def __init__(self, path, engine, on_change):
+        self.path, self.engine, self.on_change = path, engine, on_change
+        self.sock = None
+
+    def start(self):
+        try:
+            st = os.lstat(self.path)
+            if not (st.st_mode & 0o170000 == 0o140000):     # S_IFSOCK
+                raise OSError(f"{self.path} exists and is not a socket")
+            os.unlink(self.path)                             # stale socket from a previous run
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        try:
+            s.bind(self.path)            # created with the unit's UMask (0027): no group write yet
+            os.chmod(self.path, 0o660)
+            s.listen(4)
+        except OSError:
+            s.close()
+            raise
+        self.sock = s
+        threading.Thread(target=self._serve, name="lighting-control", daemon=True).start()
+        return self
+
+    def close(self):
+        s, self.sock = self.sock, None
+        if s is not None:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+    def _serve(self):
+        while self.sock is not None:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                if self.sock is None:
+                    return
+                time.sleep(0.1)
+                continue
+            try:
+                self._handle(conn)
+            except Exception as e:      # noqa: BLE001 - never let a client disturb the daemon
+                log("warn", f"lighting control: {type(e).__name__}: {e}")
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _peer_uid(conn):
+        try:
+            _pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                                  struct.calcsize("3i")))
+            return uid
+        except (OSError, AttributeError, struct.error):
+            return None
+
+    def _handle(self, conn):
+        end = time.monotonic() + LIGHTING_READ_TIMEOUT_S
+        buf = b""
+        while b"\n" not in buf:
+            left = end - time.monotonic()
+            if left <= 0:
+                return self._reply(conn, {"ok": False, "error": "timeout reading the request"})
+            conn.settimeout(left)
+            try:
+                chunk = conn.recv(LIGHTING_REQ_MAX + 1 - len(buf))
+            except socket.timeout:
+                return self._reply(conn, {"ok": False, "error": "timeout reading the request"})
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > LIGHTING_REQ_MAX:
+                return self._reply(conn, {"ok": False, "error": f"request longer than {LIGHTING_REQ_MAX} bytes"})
+        line = buf.split(b"\n", 1)[0]
+        reply, new = handle_lighting_request(line, self.engine)
+        if new is not None:
+            self.on_change(new, self._peer_uid(conn))
+        self._reply(conn, reply)
+
+    @staticmethod
+    def _reply(conn, data):
+        conn.settimeout(LIGHTING_READ_TIMEOUT_S)
+        try:
+            conn.sendall((json.dumps(data, separators=(",", ":")) + "\n").encode())
+        except OSError:
+            pass
+
+
+def start_lighting(a, status_path):
+    """Daemon: lighting engine (restores the saved setting) + control socket. Never raises:
+    lighting problems are logged and cooling goes on without them."""
+    engine = LightingEngine(log).start()
+    state_file = lighting_file_path(getattr(a, "lighting_file", None))
+    saved = load_lighting(state_file)
+    if saved is not None:
+        log("info", f"lighting restored: {describe_lighting(saved)}")
+        engine.set_state(saved)
+
+    def on_change(new, uid):
+        log("info", f"lighting set by uid {uid if uid is not None else '?'}: {describe_lighting(new)}")
+        save_lighting(state_file, new)
+
+    control = None
+    path = control_socket_path(getattr(a, "control_socket", None), status_path)
+    if path:
+        try:
+            control = ControlServer(path, engine, on_change).start()
+            log("info", f"lighting control socket {path}")
+        except OSError as e:
+            log("warn", f"no lighting control socket ({path}): {e}")
+    return engine, control
+
+
+def stop_lighting(engine, control):
+    if control is not None:
+        control.close()
+    engine.stop(timeout=RGB_IO_TIMEOUT_S + 0.2)
+
+
+def describe_lighting(s):
+    if s["effect"] == "rainbow":
+        return "rainbow (firmware)"
+    if s["effect"] == "off":
+        return "off"
+    if s["effect"] == "pulse":
+        return f"pulse #{s['color']}"
+    if s["effect"] == "cycle":
+        return f"cycle at {s['brightness']}%"
+    return f"{s['effect']} #{s['color']} at {s['brightness']}%"
+
+
 # ----------------------------------------------------------------- daemon (systemd)
 def log(level, msg):
     """Print one line; under systemd add a syslog priority prefix (<2> crit, <4> warning)."""
@@ -675,7 +1327,7 @@ def status_file_path(arg):
     return os.path.join(rd, "status.json") if rd else STATUS_FILE
 
 
-def build_status(state, temp, sent, guard, st, modes, device, forced):
+def build_status(state, temp, sent, guard, st, modes, device, forced, lighting=None):
     """The status file content (schema 1). Temperatures in C; None when unknown."""
     return {
         "schema": 1,
@@ -699,6 +1351,9 @@ def build_status(state, temp, sent, guard, st, modes, device, forced):
         "limits": {"liquid_alarm_c": LIQUID_ALARM_C, "liquid_clear_c": LIQUID_CLEAR_C,
                    "fallback_temp_c": FALLBACK_TEMP_C},
         "warnings": list(RECENT_WARNINGS),
+        # present (even None = never set) when the daemon has lighting control: the GUI
+        # shows its Lighting section only then. effect/color/brightness/error.
+        "lighting": lighting,
     }
 
 
@@ -919,6 +1574,8 @@ def cmd_daemon(a):
         print("DRY RUN - nothing sent. Add --apply to run it.")
         return
     signal.signal(signal.SIGTERM, _on_sigterm)
+    if FAKE_DEVICE is not None and getattr(a, "status_file", None) is None:
+        a.status_file = ""            # never the real service's /run/waterforce: only explicit paths
     sensor_lost = not sensor          # one message when lost, one when found again
     moved_from = None
     last_search = time.monotonic()
@@ -940,6 +1597,7 @@ def cmd_daemon(a):
     last_err, last_err_t, last_stuck = None, -1e9, 0
     writer = StatusWriter(status_file_path(getattr(a, "status_file", None)))
     last_st, modes, last_write_t = None, None, -1e9     # for the status file only
+    engine, control = start_lighting(a, writer.path)    # RGB: own thread, low-priority I/O
     sd_notify("READY=1")    # the loop below keeps running (and pinging) even without the cooler
     try:
         while True:
@@ -978,6 +1636,7 @@ def cmd_daemon(a):
                     if c is None:
                         raise OSError("cooler not found")
                     log("info", f"cooler on {c.path}")
+                    engine.set_cooler(c)
                     last_sent = None
                     last_err = None
                 c.deadline = budget_end
@@ -1038,6 +1697,7 @@ def cmd_daemon(a):
                 if msg != last_err or now - last_err_t >= 10:   # at most every 10 s per message
                     log("warn", f"cooler error: {msg}; closing and re-discovering")
                     last_err, last_err_t = msg, now
+                engine.set_cooler(None)
                 if c is not None:
                     c.close()
                 c = None
@@ -1055,7 +1715,8 @@ def cmd_daemon(a):
             if now - last_write_t >= STATUS_WRITE_S:    # hand-off only: never waits, never raises
                 last_write_t = now
                 writer.submit(build_status(overall_state(c is not None, temp, guard), temp, sent, guard,
-                                           last_st, modes, c.path if c is not None else None, forced))
+                                           last_st, modes, c.path if c is not None else None, forced,
+                                           engine.status()))
             time.sleep(max(0.0, DAEMON_TICK_S - (time.monotonic() - now)))
     except KeyboardInterrupt:       # SIGTERM (systemd stop) or Ctrl+C: a clean stop
         clean_stop = True
@@ -1063,9 +1724,10 @@ def cmd_daemon(a):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         sd_notify("STOPPING=1")
+        stop_lighting(engine, control)     # no RGB frame may compete with the safe temperature
         temp = read_cpu_temp(sensor)
         writer.submit(build_status("shutting-down", temp, last_sent, guard, last_st, modes,
-                                   c.path if c is not None else None, forced))
+                                   c.path if c is not None else None, forced, engine.status()))
         writer.flush(0.3)       # short: the safe temperature below matters more
         leave_cooler(c, a.device, clean_stop, temp)
 
@@ -1089,9 +1751,121 @@ def cmd_safe_temp(a):
         sys.exit(1)
 
 
+def default_control_sockets():
+    paths = [os.path.join(os.path.dirname(STATUS_FILE), LIGHTING_SOCKET)]
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        paths.append(os.path.join(xdg, "waterforce", LIGHTING_SOCKET))
+    return paths
+
+
+def lighting_exchange(path, req, timeout=2.0):
+    """Send one request to the daemon's lighting socket; returns the reply dict."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as s:
+        s.settimeout(timeout)
+        s.connect(path)
+        s.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf and len(buf) < 65536:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.split(b"\n", 1)[0].decode())
+
+
+def open_rgb_direct(explicit=None):
+    """--direct: open the hidraw node WITHOUT any probe (no status query), so only RGB frames
+    go out. More than one node needs --device."""
+    if FAKE_DEVICE is not None:
+        return FAKE_DEVICE
+    nodes = [explicit] if explicit else find_nodes()
+    if not nodes:
+        sys.exit("no hidraw node for 1044:7a4d found. Is the cooler's USB cable connected?")
+    if len(nodes) > 1:
+        sys.exit(f"several hidraw nodes {nodes}: choose one with --device")
+    try:
+        return Cooler(nodes[0])
+    except PermissionError:
+        sys.exit(f"permission denied on {nodes[0]}. Install the udev rule (see README.md).")
+
+
+def cmd_rgb(a):
+    if a.action == "get":
+        req = {"v": 1, "op": "get"}
+    else:
+        want = {"effect": "off" if a.action == "off" else ("static" if a.action == "color" else a.effect)}
+        if getattr(a, "color", None) is not None:
+            want["color"] = a.color
+        if getattr(a, "brightness", None) is not None:
+            want["brightness"] = a.brightness
+        try:
+            state = validate_lighting(want, RGB_DEFAULT)
+        except ValueError as e:
+            sys.exit(f"rgb: {e}")
+        req = {"v": 1, "op": "set", "lighting": want}
+        once, steps, _ = lighting_plan(state, None)
+        print(f"lighting -> {describe_lighting(state)}")
+        print("frames (first bytes, zero padded to 6144):",
+              ", ".join(build_report(*f)[:len(f) + 1].hex(" ") for f in once) or "-")
+        if steps:
+            print(f"then looped: {len(steps)} steps of 99 cd, period {sum(h for _, h in steps):.3f} s")
+        if a.direct and steps and a.seconds is None and a.apply:
+            print("runs in the foreground until Ctrl+C (or --seconds)")
+    if a.action != "get" and not a.apply:
+        print("DRY RUN - nothing sent. Add --apply to send it "
+              "(through the service; --direct writes to hidraw itself).")
+        return
+    if a.direct:
+        if a.action == "get":
+            sys.exit("rgb get needs the service (the cooler cannot report its lighting)")
+        c = open_rgb_direct(a.device)
+        engine = LightingEngine(lambda level, msg: print(f"{level}: {msg}", file=sys.stderr, flush=True))
+        engine.set_state(state)
+        engine.set_cooler(c)
+        engine.start()
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        try:
+            if steps:
+                if a.seconds is None:
+                    while True:
+                        time.sleep(1)
+                time.sleep(a.seconds)
+            elif not engine.idle.wait(5):
+                sys.exit(f"rgb: frames not sent within 5 s ({engine.last_error or 'device busy'})")
+        except KeyboardInterrupt:
+            pass
+        finally:
+            engine.stop()
+            print(f"sent {engine.sent} frame(s), skipped {engine.skipped}, errors {engine.errors}")
+        return
+    paths = [a.socket] if a.socket else default_control_sockets()
+    errors = []
+    for path in paths:
+        if not os.path.exists(path):
+            errors.append(f"{path}: not found")
+            continue
+        try:
+            reply = lighting_exchange(path, req)
+        except PermissionError:
+            sys.exit(f"permission denied on {path}: add your user to the group 'waterforce' "
+                     "(sudo usermod -aG waterforce $USER) and log in again")
+        except (OSError, ValueError) as e:
+            errors.append(f"{path}: {type(e).__name__}: {e}")
+            continue
+        if not reply.get("ok"):
+            sys.exit(f"rgb: the service rejected it: {reply.get('error')}")
+        cur = reply.get("lighting")
+        print("lighting now:", describe_lighting(cur) if cur else "never set (left as the cooler has it)")
+        return
+    sys.exit("rgb: no lighting control socket reachable (is the service running?): " + "; ".join(errors))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--device", help="explicit /dev/hidrawN node")
+    p.add_argument("--fake-device", action="store_true",
+                   help="no hardware: frames are logged (stderr) instead of sent; replies are made up")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list").set_defaults(fn=cmd_list)
     sub.add_parser("info").set_defaults(fn=cmd_info)
@@ -1120,11 +1894,39 @@ def main():
     sd.add_argument("--status-file", metavar="PATH", default=None,
                     help="JSON state for the GUI, rewritten every second (default: "
                          "$RUNTIME_DIRECTORY/status.json, else /run/waterforce/status.json; '' = off)")
+    sd.add_argument("--control-socket", metavar="PATH", default=None,
+                    help="lighting control socket, mode 0660 (default: control.sock next to the status "
+                         "file; '' = off)")
+    sd.add_argument("--lighting-file", metavar="PATH", default=None,
+                    help="saved lighting setting (default: $STATE_DIRECTORY/lighting.json; '' = off)")
     sd.set_defaults(fn=cmd_daemon)
+    sr = sub.add_parser("rgb", help="ring lighting: through the service, or --direct (dry run by default)")
+    rsub = sr.add_subparsers(dest="action", required=True)
+    for name in ("color", "off", "effect", "get"):
+        rp = rsub.add_parser(name)
+        if name == "color":
+            rp.add_argument("color", help="RRGGBB")
+        if name == "effect":
+            rp.add_argument("effect", choices=[e for e in RGB_EFFECTS if e != "off"])
+            rp.add_argument("--color", help="RRGGBB (static, flash, dflash, pulse)")
+        if name in ("color", "effect"):
+            rp.add_argument("--brightness", type=int, help="0-100 (default 80, like GCC)")
+        if name != "get":
+            rp.add_argument("--apply", action="store_true", help="actually send (default: dry run)")
+            rp.add_argument("--direct", action="store_true",
+                            help="write to hidraw from this process (no service; only 99 cd / 99 c9 frames)")
+            rp.add_argument("--seconds", type=float, help="--direct effects: run time (default: until Ctrl+C)")
+        else:
+            rp.set_defaults(apply=True, direct=False)
+        rp.add_argument("--socket", help="lighting control socket of the service")
+        rp.set_defaults(fn=cmd_rgb)
     ss = sub.add_parser("safe-temp", help=f"send {FALLBACK_TEMP_C} C once (used by the service on stop)")
     ss.add_argument("--apply", action="store_true", help="actually send (default: dry run)")
     ss.set_defaults(fn=cmd_safe_temp)
     a = p.parse_args()
+    if a.fake_device:
+        global FAKE_DEVICE
+        FAKE_DEVICE = FakeDevice()
     a.fn(a)
 
 
