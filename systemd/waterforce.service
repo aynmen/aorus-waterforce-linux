@@ -38,8 +38,15 @@ Environment=PYTHONUNBUFFERED=1
 RuntimeDirectory=waterforce
 RuntimeDirectoryMode=0755
 UMask=0027
+# /run/waterforce/control.sock: the lighting control socket (mode 0660, owner and group
+# "waterforce"). Members of the group can change the ring lighting (GUI or `waterforce.py rgb`);
+# it accepts lighting requests only, never fan/pump/temperature changes.
+# /var/lib/waterforce/lighting.json: the last lighting setting, restored at start.
+StateDirectory=waterforce
+StateDirectoryMode=0700
 
-# Sandboxing: the daemon only reads /sys (CPU sensor) and opens the cooler's hidraw node.
+# Sandboxing: the daemon only reads /sys (CPU sensor), opens the cooler's hidraw node, and
+# writes its runtime/state directories (status file, lighting socket, lighting setting).
 DevicePolicy=closed
 DeviceAllow=char-hidraw rw
 NoNewPrivileges=yes
