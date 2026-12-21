@@ -93,8 +93,8 @@ The palette is inferred by inverting `floor(c × 0.8)` (and ×0.9 … in Pulse):
 | white | `cc cc cc` | `FFFFFF` |
 
 ## 7. Open points
-1. **Pump head: not working yet.** On the tested cooler, `99 cd` changes the radiator fan rings only (section 8). The
-   pump head did not change in any test. How (or whether) its light is controlled is unknown.
+1. **Pump head: not a lighting zone.** The round screen on the pump head is an LCD, which the lighting commands do
+   not control. On the tested cooler, only the radiator fan rings are confirmed to follow `99 cd` (section 8).
 2. `99 c9` field meanings, and all mode IDs other than 01/08 (never sent by waterforce).
 3. Brightness and speed were not changed in the capture session: the brightness scaling is only confirmed at 80 %,
    and the GCC speed → timing mapping of the streamed effects is unknown (waterforce uses the default speed).
@@ -113,8 +113,9 @@ One WATERFORCE X 360, Linux `hidraw`, no kernel driver detached, the waterforce 
 |---|---|
 | one `99 cd cc 00 00` | no visible change (the colour before was not known) |
 | `99 c9 01 64 0a cc`, then `99 cd cc 00 00` 38 ms later | not recorded |
-| `99 cd cc 00 00` every 0.3 s for 10 s | the three radiator fan rings red; the pump head unchanged (blue-white) |
-| `99 cd 00 ff 00` / `00 00 ff` / `ff ff ff`, each every 0.3 s for 10 s | the fan rings green, blue, white; the pump head unchanged |
+| `99 cd cc 00 00` every 0.3 s for 10 s | the three radiator fan rings red; the pump-head LCD unchanged |
+| `99 cd 00 ff 00` / `00 00 ff` / `ff ff ff`, each every 0.3 s for 10 s | the fan rings green, blue, white; the pump-head LCD unchanged |
 
-Every write returned 6144 bytes. The fan, pump and liquid readings were unaffected. Not yet tested on the hardware:
-off, the streamed effects, rainbow wave, brightness values other than 100 % and 80 %.
+The round screen on the pump head is an LCD, not a lighting zone: the lighting commands do not control it. Only the
+fan rings are confirmed. Every write returned 6144 bytes. The fan, pump and liquid readings were unaffected. Not yet
+tested on the hardware: off, the streamed effects, rainbow wave, brightness values other than 100 % and 80 %.
