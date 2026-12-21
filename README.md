@@ -52,6 +52,9 @@ not supported. The LCD screen of the cooler is not supported (out of scope).
 | ![Liquid alarm, Arabic, right-to-left](docs/screenshots/ar-light-liquid.png) | ![Sensor fault, German](docs/screenshots/de-dark-sensor.png) |
 | ![Lighting tab, static colour](docs/screenshots/en-light-lighting-static.png) | ![Lighting tab, rainbow wave preview](docs/screenshots/en-dark-lighting-rainbow.png) |
 
+The Lighting tab screenshots show the GUI's own preview drawing, not a photo or capture of the
+cooler.
+
 All states and the Lighting tab, light and dark, in several languages: [`docs/screenshots/`](docs/screenshots/).
 
 ### The one thing you must know
@@ -233,8 +236,8 @@ WATERFORCE X 360, Linux, hidraw, with the service running):
   the fans, pump and liquid readings were not affected.
 - Verified: the report layout. The device's HID report descriptor uses report ID `0x99`
   with 6144-byte output reports, which is what is sent.
-- Not working: the **pump head** never changed colour in these tests. It may not be driven
-  by `99 cd`, or it may not be an RGB light at all.
+- Not lighting: the round screen on the **pump head** is an LCD, which the lighting commands
+  do not control. Only the fan rings are confirmed.
 - Not settled: whether **one** `99 cd` frame is enough (a single frame showed no visible
   change once, but the previous colour was not known), and whether `99 c9 01 64 0a cc` is
   needed first.
