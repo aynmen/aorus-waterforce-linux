@@ -88,8 +88,8 @@ group, so it never loses access when a session ends. Run from the project folder
 
 ```
 # get the code
-git clone https://github.com/aynmen/waterforce-linux.git
-cd waterforce-linux
+git clone https://github.com/aynmen/aorus-waterforce-linux.git
+cd aorus-waterforce-linux
 
 # 0. only if you used the old user service: stop and disable it first
 #    (otherwise skip this line)
