@@ -3,11 +3,13 @@
 An unofficial Linux tool for the Gigabyte **AORUS WATERFORCE X 240 / 280 / 360** AIO liquid
 coolers (USB `1044:7a4d`). It replaces the parts of Gigabyte Control Center (Windows only)
 that matter for cooling: reading the status, choosing the fan mode, and — most important —
-**feeding the CPU temperature to the cooler**.
+**feeding the CPU temperature to the cooler**. It also sets the **RGB lighting**
+(colour, brightness, effects; experimental, see [Lighting](#lighting-rgb)) from the same service
+and the same GUI.
 
 Single Python 3 file, standard library only, talks to `/dev/hidraw*`. The service and the
-command line have **no third-party dependencies**. The optional monitor GUI needs PySide6
-(see [GUI](#gui-optional-monitor-only)).
+command line have **no third-party dependencies**. The optional GUI needs PySide6
+(see [GUI](#gui-optional)).
 
 > **Disclaimer:** this is an **unofficial** project. It is **not affiliated with, endorsed
 > by, or supported by Gigabyte**. The protocol was worked out from USB traffic and tested on
@@ -32,7 +34,14 @@ not supported. The LCD screen of the cooler is not supported (out of scope).
   presets (no custom pump curves).
 - Safety fallbacks: a high temperature when the CPU sensor fails or the service stops, fan
   mode 4 on a liquid alarm or a liquid sensor fault, glitch-filtered liquid readings.
-- Optional tray icon and monitor window (PySide6), read-only, in 12 languages.
+- RGB lighting (experimental; verified on the radiator fan rings): static colour, brightness,
+  off, flash, double flash, pulse, colour cycle and the cooler's own rainbow wave. Effects run
+  inside the service, so they keep going when the GUI is closed, and the last setting comes
+  back after a restart (see
+  [Lighting](#lighting-rgb)). Lighting never delays the cooling: it only gets the device when
+  the cooling loop does not need it.
+- Optional tray icon and window (PySide6) in 12 languages: a monitor tab and a Lighting
+  tab. Apart from lighting requests it never sends anything.
 - No third-party dependencies for the service and the command line.
 
 ### Screenshots
@@ -105,13 +114,21 @@ sudo systemctl enable --now waterforce.service
 systemctl status waterforce
 journalctl -u waterforce -f
 python3 waterforce.py status        # as your user (uaccess)
+
+# 5. optional, to change the RGB lighting (GUI or `waterforce.py rgb`) as your user:
+#    join the group "waterforce", then log out and back in
+sudo usermod -aG waterforce $USER
 ```
 
 The service runs as the unprivileged user `waterforce` in a sandbox (no capabilities,
 read-only system, only hidraw devices allowed, no network). `Type=notify` with
 `WatchdogSec=10`, `Restart=always`, `RestartSec=1`. It writes its state every second to
-`/run/waterforce/status.json` (readable by everyone) for the GUI. After updating `waterforce.py`, repeat
-`sudo install -Dm755 waterforce.py /usr/local/bin/waterforce.py` and
+`/run/waterforce/status.json` (readable by everyone) for the GUI. It listens for lighting
+requests on `/run/waterforce/control.sock` (mode 0660, group `waterforce`) and keeps the last
+lighting setting in `/var/lib/waterforce/lighting.json` (`StateDirectory=`). After updating
+`waterforce.py`, repeat `sudo install -Dm755 waterforce.py /usr/local/bin/waterforce.py`,
+re-install the unit file if it changed (`sudo install -Dm644 systemd/waterforce.service
+/etc/systemd/system/waterforce.service` and `sudo systemctl daemon-reload`), then
 `sudo systemctl restart waterforce`.
 
 Undo (back to the user service):
@@ -163,14 +180,98 @@ safety send fails (the main process still sends 90 C through its open handle).
     (see above).
   - With `--no-set-modes` it never changes modes; only the 90 °C fallbacks remain.
 
-### GUI (optional, monitor only)
+### Lighting (RGB)
 
-A tray icon (green / orange / red, numbers in the tooltip) and a window with the state, CPU
-and liquid temperature, fan and pump speed, a 5-minute chart, the service line and a
-**Copy diagnostic report** button. It **only reads** the status file that the service
-rewrites every second (`/run/waterforce/status.json`, mode 0644; for the user service
-`$XDG_RUNTIME_DIR/waterforce/status.json`). It never opens `/dev/hidraw*` and never sends
-anything to the cooler. If the file is missing or older than 5 seconds the window turns red:
+The lighting protocol was worked out from USB captures of Gigabyte Control Center
+(`docs/rgb/RGB_PROTOCOL.md`). Only two commands are ever sent for lighting:
+
+- `99 cd RR GG BB`: show this colour now. Brightness is applied on the computer, like GCC
+  does it: `channel × brightness / 100`, rounded down. The default is **80 %**, GCC's
+  default (so `FF0000` goes out as `cc 00 00`).
+- `99 c9 …`: firmware mode. Only the two frames GCC was seen sending are used:
+  `99 c9 08 64 09 cc cc` (rainbow wave, run by the cooler itself) and `99 c9 01 64 0a cc`
+  (back to direct colour; sent once before the first colour after start, after a reconnect
+  and after rainbow wave).
+
+| effect | how |
+|--------|-----|
+| static | one `99 cd` frame |
+| off | `99 cd 00 00 00` |
+| flash | colour 0.315 s, then dark until 1.345 s (GCC timing) |
+| double flash | colour 0.33 s, dark 0.31 s, colour 0.31 s, dark 1.23 s |
+| pulse | 24 steps of 0.2415 s, 10 % … 100 % … 0 % (always up to full brightness, like GCC) |
+| colour cycle | red → yellow → green → cyan → blue → magenta, 10 steps of 0.297 s each |
+| rainbow wave | firmware mode `08` (speed and brightness cannot be set yet) |
+
+Flash, double flash, pulse and colour cycle are streamed by the service, as GCC does, at GCC's
+default speed. **How it fits with cooling:** every write to the cooler goes through one lock.
+The cooling loop waits for it, with a time limit, and comes first. The lighting thread
+waits at most 50 ms. If the cooling loop is waiting or busy, the lighting thread skips its
+frame instead of queueing behind it. A status request and its reply are never split by a
+lighting frame. Two lighting frames are always at least 50 ms apart. The fan/pump safety
+logic is unchanged.
+
+**Lighting support is experimental.** What has been checked on real hardware so far (one
+WATERFORCE X 360, Linux, hidraw, with the service running):
+
+- Verified: `99 cd RR GG BB` frames, resent every 0.3 s for 10 s, set the **three radiator
+  fan rings** to red, green, blue and white. Every write was a full 6144-byte report and
+  the fans, pump and liquid readings were not affected.
+- Verified: the report layout. The device's HID report descriptor uses report ID `0x99`
+  with 6144-byte output reports, which is what is sent.
+- Not working: the **pump head** never changed colour in these tests. It may not be driven
+  by `99 cd`, or it may not be an RGB light at all.
+- Not settled: whether **one** `99 cd` frame is enough (a single frame showed no visible
+  change once, but the previous colour was not known), and whether `99 c9 01 64 0a cc` is
+  needed first.
+- Only tested against the fake device: off, flash, double flash, pulse, colour cycle,
+  rainbow wave, the brightness scaling, the control socket and the GUI's Lighting tab.
+
+**Not known yet** (not offered): the meaning of the `99 c9` bytes after the mode number,
+firmware modes other than `01` and `08`, firmware speed/brightness, GCC's speed setting for
+the streamed effects. Lighting is never touched until you set it once; after that the
+service restores the last setting at start.
+
+```
+waterforce.py rgb color FF0000 [--brightness 80] [--apply]
+waterforce.py rgb effect flash|dflash|pulse|cycle|rainbow [--color RRGGBB] [--brightness N] [--apply]
+waterforce.py rgb off [--apply]
+waterforce.py rgb get
+```
+
+Without `--apply` this is a dry run: it prints the frames and sends nothing. With `--apply`
+the request goes to the running service, if your user is in the `waterforce` group
+(`sudo usermod -aG waterforce $USER`, then log out and back in). `--direct` writes to hidraw
+from the command line itself, without the service; with `--direct` only `99 cd`/`99 c9`
+frames are sent, with no status query (effects run until Ctrl+C or `--seconds`).
+`--fake-device` (before the subcommand: `waterforce.py --fake-device rgb … --direct --apply`)
+uses an in-memory cooler that only prints the frames.
+
+The socket protocol is one JSON line per connection:
+`{"v":1,"op":"get"}` or `{"v":1,"op":"set","lighting":{"effect":"static","color":"FF0000","brightness":80}}`.
+Requests are checked strictly (unknown fields are refused), at most 1024 bytes, and must
+arrive within 1 s. There is no request for fans, pump or temperature.
+
+### GUI (optional)
+
+A tray icon (green / orange / red, numbers in the tooltip) and a window. At the top, for
+every tab: the state of the service. Below it, two tabs:
+
+- **Fans & Pump:** CPU and liquid temperature, fan and pump speed, and a 5-minute chart.
+- **Lighting:** a drawing of the cooler (pump head, tubes, radiator, three fans) whose rings show
+  the lighting the service is running. Effects are animated in the drawing with GCC's timings.
+  The drawing is made by the GUI itself, sends nothing, and only approximates the real LEDs.
+  Next to it: effect buttons (static, pulse, flash, double flash, colour cycle, rainbow wave,
+  off), 8 preset colours plus *Custom…*, brightness (disabled for pulse and rainbow wave, with
+  the reason shown) and *Turn off*.
+
+At the bottom: the service line and a **Copy diagnostic report** button. The GUI
+reads the status file that the service rewrites every second (`/run/waterforce/status.json`,
+mode 0644; for the user service `$XDG_RUNTIME_DIR/waterforce/status.json`). It never opens
+`/dev/hidraw*` and never writes files of its own. The only thing it sends is a lighting
+request to the service's socket, through `gui/lighting_client.py`, which cannot build any other
+request. Without permission for the socket, the Lighting tab shows the `usermod` command
+above. If the status file is missing or older than 5 seconds the window turns red:
 *"Service stopped: the cooler keeps the last value it received, so cooling may not be safe
 under load"*, with the commands to start it and to see why it stopped.
 
@@ -180,12 +281,21 @@ under load"*, with the commands to start it and to see why it stopped.
   (Fusion elsewhere); system fonts only. The status colours are the only decoration.
 - **Languages:** English, Arabic, Turkish, and — **needing review by a native speaker** —
   Russian, Spanish, French, German, Portuguese (Brazil), Chinese (Simplified), Japanese,
-  Hindi, Persian. Picked from the system language, or by hand in *Settings…*; missing
+  Hindi, Persian. **English by default** (the system language is not used); choose another
+  one in *Settings…* (kept for the next start), or for one run with `--lang ar`. Missing
   strings fall back to English. Arabic and Persian are fully right-to-left (the chart's time
   axis stays left-to-right). °C or °F. Logs, service messages, the command line and the
   diagnostic report stay in English. See `gui/i18n/README.md` to help translate.
 - **Screenshots:** `docs/screenshots/` (`<lang>-<light|dark>-<state>.png`, e.g.
-  `docs/screenshots/ar-dark-stopped.png`).
+  `docs/screenshots/ar-dark-stopped.png`; Lighting tab: `<lang>-<light|dark>-lighting-<effect>.png`).
+
+Preview the whole GUI without a cooler, from the project folder (two terminals). The fake
+service only prints the frames it would send:
+
+    mkdir -p /tmp/wf-preview
+    python3 waterforce.py --fake-device daemon --apply --status-file /tmp/wf-preview/status.json \
+        --lighting-file /tmp/wf-preview/lighting.json
+    python3 gui/waterforce_gui.py --show --no-tray --status-file /tmp/wf-preview/status.json
 
 Try it with a fake status (no service, no cooler needed):
 
@@ -196,7 +306,7 @@ Install for everyone, with autostart of the tray icon for your user (run these y
 
     sudo pacman -S pyside6
     sudo install -d /usr/local/share/waterforce/gui/i18n
-    sudo install -m644 gui/waterforce_gui.py /usr/local/share/waterforce/gui/
+    sudo install -m644 gui/waterforce_gui.py gui/lighting_client.py /usr/local/share/waterforce/gui/
     sudo install -m644 gui/i18n/*.qm /usr/local/share/waterforce/gui/i18n/
     install -Dm644 gui/waterforce-gui.desktop ~/.config/autostart/waterforce-gui.desktop
 
@@ -215,8 +325,10 @@ waterforce.py curve fan|pump            # stored curve (0xD9)
 waterforce.py set-mode fan 6 [--apply]  # fan modes 0 1 2 4 5 6
 waterforce.py set-mode pump 0 [--apply] # pump presets 0 1 4 only
 waterforce.py host-temp [--apply] [--once] [--quiet]
-waterforce.py daemon [--apply] [--no-set-modes] [--verbose]
+waterforce.py daemon [--apply] [--no-set-modes] [--verbose] [--control-socket PATH] [--lighting-file PATH]
 waterforce.py safe-temp [--apply]       # send 90 C once
+waterforce.py rgb color|effect|off|get  # ring lighting, see "Lighting (RGB)"
+waterforce.py --fake-device …           # no hardware: frames are printed, replies are made up
 ```
 
 ### Fan modes (measured on a WATERFORCE X 360, liquid 20 °C)
@@ -256,8 +368,13 @@ temperature in `sensors`). It controls nothing, and it works fine together with 
 - `tools/usbpcap_dump.py` — prints the cooler traffic from a USBPcap capture
 - `tools/loadtest.py` — 6-minute load test of the running service (sends nothing to the cooler)
 - `tools/framecompare.py` — compares the logged bad status frames with normal ones (listens only, sends nothing)
+- `docs/rgb/RGB_PROTOCOL.md` — the RGB protocol, decoded from GCC captures, and its open points
+- `docs/rgb/HANDOFF.md`, `docs/rgb/wf_rgb.py` — notes and a standalone reference sender from the
+  capture work (not used by the tool)
 - `tests/test_offline.py` — offline tests, no hardware: `python3 -m unittest discover -s tests -v`
-- `gui/waterforce_gui.py` — optional monitor GUI (PySide6), reads the status file only
+- `tests/test_rgb.py` — lighting tests against the fake device (frames, effects, lock priority, socket)
+- `gui/waterforce_gui.py` — optional GUI (PySide6): monitor + lighting
+- `gui/lighting_client.py` — the GUI's only way to send anything: lighting requests to the service
 - `gui/i18n/` — GUI translations (`.ts` sources, `.qm` built files, `update.sh`)
 - `gui/waterforce-gui.desktop` — XDG autostart entry for the tray icon
 - `tools/fake_status.py` — writes a fake status file to try the GUI without the service
@@ -279,6 +396,8 @@ Chinese, Japanese, Hindi and Persian still need a native speaker; see `gui/i18n/
 - **Safety rules:** do not add commands that were not observed from the vendor software,
   never add custom pump curves, keep writes as a dry run unless `--apply` is given, and do
   not weaken the fallbacks (90 °C on stop/sensor failure, the hard limits, the liquid alarm).
+  Lighting sends only `99 cd` and the two known `99 c9` frames, always on the low-priority
+  side of the I/O lock.
 - **Protocol work:** write your own code. Do not submit vendor code, decompiled code, or
   USB captures that contain other devices' data.
 
