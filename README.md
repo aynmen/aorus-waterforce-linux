@@ -125,11 +125,24 @@ read-only system, only hidraw devices allowed, no network). `Type=notify` with
 `WatchdogSec=10`, `Restart=always`, `RestartSec=1`. It writes its state every second to
 `/run/waterforce/status.json` (readable by everyone) for the GUI. It listens for lighting
 requests on `/run/waterforce/control.sock` (mode 0660, group `waterforce`) and keeps the last
-lighting setting in `/var/lib/waterforce/lighting.json` (`StateDirectory=`). After updating
-`waterforce.py`, repeat `sudo install -Dm755 waterforce.py /usr/local/bin/waterforce.py`,
-re-install the unit file if it changed (`sudo install -Dm644 systemd/waterforce.service
-/etc/systemd/system/waterforce.service` and `sudo systemctl daemon-reload`), then
-`sudo systemctl restart waterforce`.
+lighting setting in `/var/lib/waterforce/lighting.json` (`StateDirectory=`).
+
+**Upgrading** (from the new source folder):
+
+- The program: `sudo install -Dm755 waterforce.py /usr/local/bin/waterforce.py` (user
+  service: `install -Dm755 waterforce.py ~/.local/bin/waterforce.py`).
+- The unit file, if it changed (it did in 0.6.0: `StateDirectory=`):
+  `sudo install -Dm644 systemd/waterforce.service /etc/systemd/system/waterforce.service` and
+  `sudo systemctl daemon-reload`. With the **user service** instead:
+  `install -Dm644 systemd/user/waterforce.service ~/.config/systemd/user/waterforce.service`
+  and `systemctl --user daemon-reload`.
+- Then `sudo systemctl restart waterforce` (user service: `systemctl --user restart waterforce`).
+- If you use the GUI, install its files again, including `gui/lighting_client.py` (new in
+  0.6.0) and the translations; see the install commands in [GUI (optional)](#gui-optional).
+- Coming from a version before 0.6.0: to change the lighting from the GUI or with
+  `waterforce.py rgb --apply`, join the group `waterforce` (step 5 above:
+  `sudo usermod -aG waterforce $USER`, then log out and back in). Not needed with the user
+  service, whose socket belongs to your user.
 
 Undo (back to the user service):
 
