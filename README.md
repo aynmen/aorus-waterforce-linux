@@ -50,8 +50,9 @@ not supported. The LCD screen of the cooler is not supported (out of scope).
 |---|---|
 | ![Normal operation](docs/screenshots/en-light-ok.png) | ![Service stopped](docs/screenshots/en-dark-stopped.png) |
 | ![Liquid alarm, Arabic, right-to-left](docs/screenshots/ar-light-liquid.png) | ![Sensor fault, German](docs/screenshots/de-dark-sensor.png) |
+| ![Lighting tab, static colour](docs/screenshots/en-light-lighting-static.png) | ![Lighting tab, rainbow wave preview](docs/screenshots/en-dark-lighting-rainbow.png) |
 
-All states, light and dark, in several languages: [`docs/screenshots/`](docs/screenshots/).
+All states and the Lighting tab, light and dark, in several languages: [`docs/screenshots/`](docs/screenshots/).
 
 ### The one thing you must know
 
