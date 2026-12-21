@@ -50,8 +50,12 @@ not supported. The LCD screen of the cooler is not supported (out of scope).
 |---|---|
 | ![Normal operation](docs/screenshots/en-light-ok.png) | ![Service stopped](docs/screenshots/en-dark-stopped.png) |
 | ![Liquid alarm, Arabic, right-to-left](docs/screenshots/ar-light-liquid.png) | ![Sensor fault, German](docs/screenshots/de-dark-sensor.png) |
+| ![Lighting tab, static colour](docs/screenshots/en-light-lighting-static.png) | ![Lighting tab, rainbow wave preview](docs/screenshots/en-dark-lighting-rainbow.png) |
 
-All states, light and dark, in several languages: [`docs/screenshots/`](docs/screenshots/).
+The Lighting tab screenshots show the GUI's own preview drawing, not a photo or capture of the
+cooler.
+
+All states and the Lighting tab, light and dark, in several languages: [`docs/screenshots/`](docs/screenshots/).
 
 ### The one thing you must know
 
@@ -88,8 +92,8 @@ group, so it never loses access when a session ends. Run from the project folder
 
 ```
 # get the code
-git clone https://github.com/aynmen/waterforce-linux.git
-cd waterforce-linux
+git clone https://github.com/aynmen/aorus-waterforce-linux.git
+cd aorus-waterforce-linux
 
 # 0. only if you used the old user service: stop and disable it first
 #    (otherwise skip this line)
@@ -125,11 +129,24 @@ read-only system, only hidraw devices allowed, no network). `Type=notify` with
 `WatchdogSec=10`, `Restart=always`, `RestartSec=1`. It writes its state every second to
 `/run/waterforce/status.json` (readable by everyone) for the GUI. It listens for lighting
 requests on `/run/waterforce/control.sock` (mode 0660, group `waterforce`) and keeps the last
-lighting setting in `/var/lib/waterforce/lighting.json` (`StateDirectory=`). After updating
-`waterforce.py`, repeat `sudo install -Dm755 waterforce.py /usr/local/bin/waterforce.py`,
-re-install the unit file if it changed (`sudo install -Dm644 systemd/waterforce.service
-/etc/systemd/system/waterforce.service` and `sudo systemctl daemon-reload`), then
-`sudo systemctl restart waterforce`.
+lighting setting in `/var/lib/waterforce/lighting.json` (`StateDirectory=`).
+
+**Upgrading** (from the new source folder):
+
+- The program: `sudo install -Dm755 waterforce.py /usr/local/bin/waterforce.py` (user
+  service: `install -Dm755 waterforce.py ~/.local/bin/waterforce.py`).
+- The unit file, if it changed (it did in 0.6.0: `StateDirectory=`):
+  `sudo install -Dm644 systemd/waterforce.service /etc/systemd/system/waterforce.service` and
+  `sudo systemctl daemon-reload`. With the **user service** instead:
+  `install -Dm644 systemd/user/waterforce.service ~/.config/systemd/user/waterforce.service`
+  and `systemctl --user daemon-reload`.
+- Then `sudo systemctl restart waterforce` (user service: `systemctl --user restart waterforce`).
+- If you use the GUI, install its files again, including `gui/lighting_client.py` (new in
+  0.6.0) and the translations; see the install commands in [GUI (optional)](#gui-optional).
+- Coming from a version before 0.6.0: to change the lighting from the GUI or with
+  `waterforce.py rgb --apply`, join the group `waterforce` (step 5 above:
+  `sudo usermod -aG waterforce $USER`, then log out and back in). Not needed with the user
+  service, whose socket belongs to your user.
 
 Undo (back to the user service):
 
@@ -219,8 +236,8 @@ WATERFORCE X 360, Linux, hidraw, with the service running):
   the fans, pump and liquid readings were not affected.
 - Verified: the report layout. The device's HID report descriptor uses report ID `0x99`
   with 6144-byte output reports, which is what is sent.
-- Not working: the **pump head** never changed colour in these tests. It may not be driven
-  by `99 cd`, or it may not be an RGB light at all.
+- Not lighting: the round screen on the **pump head** is an LCD, which the lighting commands
+  do not control. Only the fan rings are confirmed.
 - Not settled: whether **one** `99 cd` frame is enough (a single frame showed no visible
   change once, but the previous colour was not known), and whether `99 c9 01 64 0a cc` is
   needed first.
@@ -261,6 +278,9 @@ every tab: the state of the service. Below it, two tabs:
 - **Lighting:** a drawing of the cooler (pump head, tubes, radiator, three fans) whose rings show
   the lighting the service is running. Effects are animated in the drawing with GCC's timings.
   The drawing is made by the GUI itself, sends nothing, and only approximates the real LEDs.
+  The lit ring drawn around the pump head is only an illustration: on the cooler the round
+  screen on the pump head is an LCD, which the lighting commands do not control. Only the fan
+  rings are confirmed.
   Next to it: effect buttons (static, pulse, flash, double flash, colour cycle, rainbow wave,
   off), 8 preset colours plus *Custom…*, brightness (disabled for pulse and rainbow wave, with
   the reason shown) and *Turn off*.
